@@ -100,6 +100,34 @@ def test_end_to_end_ask_produces_file(tmp_path, prompt, ext, render):
     assert out.exists() and out.stat().st_size > 1000
 
 
+def test_ollama_provider_refuses_remote_url_by_default(monkeypatch):
+    # Constructing OllamaProvider against a non-loopback URL without
+    # the explicit opt-in must raise; otherwise a stray OLLAMA_URL
+    # could ship prompts off-box silently.
+    from docgen.content.ollama import OllamaProvider
+    monkeypatch.setenv("OLLAMA_URL", "http://example.com:11434")
+    monkeypatch.delenv("OLLAMA_ALLOW_REMOTE", raising=False)
+    with pytest.raises(RuntimeError):
+        OllamaProvider()
+
+
+def test_ollama_provider_accepts_loopback(monkeypatch):
+    # Loopback (127.0.0.1, ::1, localhost) must construct without opt-in.
+    from docgen.content.ollama import OllamaProvider
+    for host in ("127.0.0.1", "localhost", "[::1]"):
+        monkeypatch.setenv("OLLAMA_URL", f"http://{host}:11434")
+        # Shouldn't raise.
+        OllamaProvider()
+
+
+def test_ollama_provider_remote_with_opt_in(monkeypatch):
+    # Explicit opt-in lets a remote URL through.
+    from docgen.content.ollama import OllamaProvider
+    monkeypatch.setenv("OLLAMA_URL", "http://10.0.0.5:11434")
+    monkeypatch.setenv("OLLAMA_ALLOW_REMOTE", "1")
+    OllamaProvider()  # no raise
+
+
 def test_build_provider_rules_is_deterministic():
     # Same input → same output. This matters because people will edit
     # the ask prompt repeatedly and shouldn't see drift.

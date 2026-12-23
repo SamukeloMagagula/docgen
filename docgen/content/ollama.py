@@ -18,15 +18,13 @@ draft rather than crashing.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import List
-
-try:
-    import urllib.error
-    import urllib.request
-except ImportError:  # pragma: no cover
-    raise
 
 from . import ContentDraft, SectionDraft
 from .snippets import SECTION_SKELETONS
@@ -36,6 +34,26 @@ _DEFAULT_URL = "http://127.0.0.1:11434"
 _DEFAULT_MODEL = "llama3"
 _TIMEOUT = 60
 
+# urllib.request.urlopen honours HTTP_PROXY / HTTPS_PROXY / ALL_PROXY
+# from the environment. A proxy would route the prompt through a
+# third party — the exact outcome the docgen "no third-party API"
+# promise rules out. Build an opener with an empty ProxyHandler so
+# every outbound call ignores the ambient proxy settings.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _is_loopback(url: str) -> bool:
+    try:
+        host = urllib.parse.urlparse(url).hostname or ""
+    except ValueError:
+        return False
+    if host in ("localhost", ""):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
 
 class OllamaProvider:
     name = "ollama"
@@ -43,13 +61,22 @@ class OllamaProvider:
     def __init__(self) -> None:
         self._url = os.environ.get("OLLAMA_URL", _DEFAULT_URL).rstrip("/")
         self._model = os.environ.get("OLLAMA_MODEL", _DEFAULT_MODEL)
+        # Safety gate: refuse a non-loopback Ollama URL unless the user
+        # opts in explicitly. Otherwise a misconfigured OLLAMA_URL =
+        # "http://attacker/" would silently ship every prompt off-box.
+        if not _is_loopback(self._url) and os.environ.get("OLLAMA_ALLOW_REMOTE") != "1":
+            raise RuntimeError(
+                f"OLLAMA_URL={self._url!r} is not a loopback address. "
+                "docgen refuses to send prompts off-machine by default. "
+                "Set OLLAMA_ALLOW_REMOTE=1 if you really mean it."
+            )
 
     def healthy(self) -> bool:
         """Cheap probe: GET /api/tags. Returns False on any error so
         the auto-selector can fall back silently when the daemon is
         down or unreachable."""
         try:
-            with urllib.request.urlopen(self._url + "/api/tags", timeout=2) as resp:
+            with _NO_PROXY_OPENER.open(self._url + "/api/tags", timeout=2) as resp:
                 return 200 <= resp.status < 300
         except Exception:  # noqa: BLE001
             return False
@@ -76,7 +103,7 @@ class OllamaProvider:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+            with _NO_PROXY_OPENER.open(req, timeout=_TIMEOUT) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.URLError as err:
             raise RuntimeError(f"ollama unreachable at {self._url}: {err}") from err
