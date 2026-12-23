@@ -11,7 +11,8 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from . import __version__, render_docx, render_pptx, render_xlsx, spec, templates
+from . import __version__, ask as ask_mod, render_docx, render_pptx, render_xlsx, spec, templates
+from .content import build_provider
 
 
 _FORMATS = {
@@ -65,6 +66,24 @@ def cmd_render(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ask(args: argparse.Namespace) -> int:
+    prompt = " ".join(args.prompt).strip()
+    if not prompt:
+        raise SystemExit("error: ask needs a prompt. e.g. docgen ask \"slides on quantum computing\"")
+    plan = ask_mod.parse(prompt)
+    print(f"plan: template={plan.template} topic={plan.topic!r} style={plan.style} format={plan.output_format}")
+    provider = build_provider(args.provider)
+    print(f"provider: {provider.name}")
+    document = templates.build_from_plan(plan, provider)
+    out = Path(args.out) if args.out else Path(f"{plan.topic.replace(' ', '_')}.{plan.output_format}")
+    ext = out.suffix.lstrip(".").lower() or plan.output_format
+    if ext not in _FORMATS:
+        raise SystemExit(f"error: unknown output format {ext!r}")
+    _FORMATS[ext](document, out)
+    print(f"Wrote {out}")
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     from .server import serve
 
@@ -92,6 +111,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="output file; extension picks the format (.docx, .xlsx, .pptx)",
     )
     render.set_defaults(func=cmd_render)
+
+    ask = sub.add_parser("ask", help="natural-language prompt \u2192 document")
+    ask.add_argument("prompt", nargs="+", help="e.g. \"slides on quantum computing in creative style\"")
+    ask.add_argument("--out", "-o", help="output path (extension picks format; default is auto)")
+    ask.add_argument(
+        "--provider",
+        choices=["auto", "rules", "ollama"],
+        default="auto",
+        help="content provider. 'rules' is fully offline; 'ollama' uses a local daemon; 'auto' tries ollama, falls back to rules.",
+    )
+    ask.set_defaults(func=cmd_ask)
 
     serve = sub.add_parser("serve", help="start the local web UI")
     serve.add_argument("--host", default="127.0.0.1", help="bind host (default 127.0.0.1)")

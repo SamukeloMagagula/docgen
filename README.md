@@ -18,14 +18,63 @@ python -m venv .venv
 . .venv/bin/activate              # .\.venv\Scripts\Activate.ps1 on Windows
 pip install -e .
 
-docgen list
-docgen render -t resume -d examples/resume.json -o ada.docx
-docgen render -t invoice -d examples/invoice.json -o invoice.xlsx
-docgen render -t slides -d examples/slides.json -o roadmap.pptx
-docgen serve                       # local web UI on http://127.0.0.1:8000
+docgen list                                         # see templates
+docgen ask "modern slides on quantum computing"     # prompt mode
+docgen render -t resume -d examples/resume.json -o ada.docx   # structured mode
+docgen serve                                        # local web UI on 127.0.0.1:8000
 ```
 
 The output extension picks the format: `.docx`, `.xlsx`, `.pptx`.
+
+## Two ways in
+
+**1. `ask` — free-form prompt.** Type what you want in a sentence,
+get a drafted document back:
+
+```bash
+docgen ask "Create a modern PowerPoint about quantum computing"
+docgen ask "Professional Word report on renewable energy" -o report.docx
+docgen ask "Excel report about widget manufacturing" --provider rules
+```
+
+How `ask` works, end-to-end:
+
+1. **Parse** the prompt: keyword-based detection of doc type
+   (`slides`/`report`/…), output format (`.docx`/`.xlsx`/`.pptx`),
+   style (`modern`/`professional`/`technical`/…), and topic. Zero
+   model calls. Deterministic.
+2. **Draft** the sections via a content provider:
+   - `rules` (default offline): a built-in snippet library per topic
+     (AI, quantum computing, renewables, plus a generic fallback) is
+     composed into section bodies. Fully offline, fast, deterministic.
+   - `ollama` (optional): if you have Ollama running at
+     `127.0.0.1:11434`, the provider asks a local model to draft the
+     body text in JSON. Still no third-party API; set `OLLAMA_URL` or
+     `OLLAMA_MODEL` to override the defaults.
+   - `auto` (default): tries Ollama once; falls back to `rules` on
+     any error so the CLI never hangs waiting for a daemon that isn't
+     there.
+3. **Render** the drafted sections into a real `.docx` / `.xlsx` /
+   `.pptx` using the same template and renderer chain as the
+   structured path.
+
+Quality ceiling honestly: `rules` produces plausible first-draft
+boilerplate for known topics and a topic-substituted generic skeleton
+for everything else. `ollama` produces real prose at whatever quality
+your local model gives you. Templates for data-driven documents
+(resume, invoice, cover-letter, meeting-minutes) ignore the ask path
+and go through the structured path below — making up someone's phone
+number is worse than asking for it.
+
+**2. `render` — structured JSON.** When you know exactly what goes
+in the document:
+
+```bash
+docgen render -t invoice -d examples/invoice.json -o invoice.xlsx
+docgen render -t resume -d examples/resume.json -o ada.docx
+```
+
+Each template documents its required fields via `docgen list`.
 
 ## Templates
 
@@ -85,20 +134,20 @@ pytest -q
 The suite covers IR round-tripping, every template builder, and all
 three renderers.
 
-## Why no AI?
+## Why no third-party API?
 
 Two reasons:
 
-1. **Reproducibility.** The same input produces the same output. A
-   template-driven generator is a tool; a model-driven generator is a
-   gamble.
-2. **Privacy.** Nothing in your input ever leaves the machine. Useful
-   for anything with sensitive data (resumes, invoices, meeting
-   minutes, internal reports).
+1. **Privacy.** Nothing leaves your machine. The optional Ollama
+   provider calls `127.0.0.1` — your own daemon, your own model, your
+   own GPU/CPU. No OpenAI, no Grok, no key to lose.
+2. **Reproducibility.** The `rules` provider produces the same
+   document for the same prompt every time. Useful for drafting, for
+   anything audited, and for CI.
 
-If you want AI-written paragraphs, generate them elsewhere and paste
-them into the `"body"` field. The generator doesn't care where the
-words came from.
+If you want higher-quality prose than `rules` produces, install
+Ollama locally and pick a model (`llama3`, `mistral`, whatever fits).
+The generator's behaviour is unchanged otherwise.
 
 ## License
 

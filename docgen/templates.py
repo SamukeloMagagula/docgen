@@ -310,3 +310,58 @@ def build(template_name: str, data: dict) -> DocSpec:
             f"unknown template {template_name!r}; known: {', '.join(sorted(_BUILDERS))}"
         )
     return _BUILDERS[key](data or {})
+
+
+def build_from_plan(plan, provider) -> DocSpec:
+    """Build a DocSpec from an `ask.Plan` by letting the content
+    provider draft the sections (rules or ollama), then dropping the
+    draft into the appropriate template.
+
+    Templates like `report` and `slides` expect prose and fit the
+    draft directly. Data-driven templates (resume, invoice,
+    cover-letter, meeting-minutes) ignore the draft and use the
+    plan's topic as their title — the ask path isn't useful for those
+    without structured input, so we hand back a near-empty document
+    the user can fill in rather than making up personal details.
+    """
+    # Local imports avoid a cycle with docgen.content importing spec.
+    draft = provider.draft(plan.template, plan.topic, plan.style)
+
+    if plan.template == "slides":
+        slides_data = {
+            "title": draft.title or plan.topic,
+            "subtitle": draft.subtitle,
+            "slides": [
+                {
+                    "heading": s.heading,
+                    "body": s.body,
+                    "bullets": s.bullets,
+                }
+                for s in draft.sections
+            ],
+        }
+        return build_slides(slides_data)
+
+    if plan.template == "report":
+        report_data = {
+            "title": draft.title or plan.topic,
+            "subtitle": draft.subtitle,
+            "sections": [
+                {
+                    "heading": s.heading,
+                    "body": s.body,
+                    "bullets": s.bullets,
+                }
+                for s in draft.sections
+            ],
+        }
+        return build_report(report_data)
+
+    # Data-driven templates: stub the title only.
+    stub_data = {
+        "resume": {"name": plan.topic},
+        "cover-letter": {"applicant": plan.topic, "role": plan.topic},
+        "invoice": {"number": "0001"},
+        "meeting-minutes": {"topic": plan.topic},
+    }.get(plan.template, {})
+    return build(plan.template, stub_data)

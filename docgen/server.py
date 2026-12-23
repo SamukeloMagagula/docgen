@@ -20,7 +20,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Dict
 
-from . import render_docx, render_pptx, render_xlsx, templates
+from . import ask as ask_mod, render_docx, render_pptx, render_xlsx, templates
+from .content import build_provider
 
 _MIME = {
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -43,25 +44,38 @@ _RENDERERS = {
 }
 
 
-def _render(template: str, fmt: str, data: dict) -> tuple[bytes, str]:
-    """Build the DocSpec, render via a short-lived tempfile, return the
-    bytes and the auto-derived title. The tempfile is unlinked before
-    the response is written so the renderer never leaves state behind
-    even if the client disconnects."""
+def _render_spec(doc, fmt: str) -> bytes:
+    """Render a DocSpec in the chosen format via a short-lived tempfile."""
     if fmt not in _RENDERERS:
         raise ValueError(f"unknown format {fmt!r}")
-    doc = templates.build(template, data)
     with tempfile.NamedTemporaryFile(suffix=f".{fmt}", delete=False) as fh:
         tmp = Path(fh.name)
     try:
         _RENDERERS[fmt](doc, tmp)
-        body = tmp.read_bytes()
+        return tmp.read_bytes()
     finally:
         try:
             os.unlink(tmp)
         except OSError:
             pass
-    return body, doc.title
+
+
+def _render(template: str, fmt: str, data: dict) -> tuple[bytes, str]:
+    """Build the DocSpec, render via a short-lived tempfile, return the
+    bytes and the auto-derived title. The tempfile is unlinked before
+    the response is written so the renderer never leaves state behind
+    even if the client disconnects."""
+    doc = templates.build(template, data)
+    return _render_spec(doc, fmt), doc.title
+
+
+def _render_ask(prompt: str, provider_pref: str, fmt_override: str) -> tuple[bytes, str, str]:
+    """Run the ask pipeline end-to-end and return (bytes, title, format)."""
+    plan = ask_mod.parse(prompt)
+    fmt = (fmt_override or plan.output_format).lower()
+    provider = build_provider(provider_pref or "auto")
+    doc = templates.build_from_plan(plan, provider)
+    return _render_spec(doc, fmt), doc.title, fmt
 
 
 # -------- static HTML --------------------------------------------------
@@ -190,7 +204,37 @@ def _page() -> str:
 </head>
 <body>
   <h1>docgen</h1>
-  <p class="sub">Pick a template, edit the JSON, download a real Office file. No AI API, nothing leaves this machine.</p>
+  <p class="sub">Two ways in: a free-form prompt (fast, drafts a document), or a template + JSON (precise). Nothing leaves this machine except an optional call to a local Ollama daemon.</p>
+
+  <fieldset style="border:1px solid #334155;border-radius:12px;padding:1rem;margin-bottom:1rem">
+    <legend style="color:#94a3b8;padding:0 .5rem">Ask</legend>
+    <label for="prompt">Prompt</label>
+    <input id="prompt" placeholder="Modern slides on quantum computing"
+           style="font:inherit;width:100%;box-sizing:border-box;
+                  background:#1e293b;color:#e2e8f0;border:1px solid #334155;
+                  border-radius:8px;padding:.6rem .8rem">
+    <div class="row">
+      <div>
+        <label for="ask-provider">Provider</label>
+        <select id="ask-provider">
+          <option value="auto">auto (ollama if running, else rules)</option>
+          <option value="rules">rules (offline, snippet-based)</option>
+          <option value="ollama">ollama (local daemon only)</option>
+        </select>
+      </div>
+      <div>
+        <label for="ask-format">Format override (optional)</label>
+        <select id="ask-format">
+          <option value="">(from prompt)</option>
+          <option value="docx">Word</option>
+          <option value="xlsx">Excel</option>
+          <option value="pptx">PowerPoint</option>
+        </select>
+      </div>
+    </div>
+    <button onclick="askPrompt()" style="margin-top:.8rem">Draft &amp; download</button>
+    <div class="err" id="ask-err"></div>
+  </fieldset>
 
   <label for="template">Template</label>
   <select id="template" onchange="loadExample()">{options}</select>
@@ -267,6 +311,40 @@ def _page() -> str:
     }}
   }}
 
+  async function askPrompt() {{
+    const prompt = document.getElementById("prompt").value.trim();
+    const provider = document.getElementById("ask-provider").value;
+    const format = document.getElementById("ask-format").value;
+    const err = document.getElementById("ask-err");
+    err.textContent = "";
+    if (!prompt) {{ err.textContent = "Type a prompt first."; return; }}
+    try {{
+      const resp = await fetch("/ask", {{
+        method: "POST",
+        headers: {{"Content-Type": "application/json"}},
+        body: JSON.stringify({{prompt, provider, format}})
+      }});
+      if (!resp.ok) {{
+        err.textContent = "Error: " + (await resp.text());
+        return;
+      }}
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      const disp = resp.headers.get("Content-Disposition") || "";
+      const m = disp.match(/filename="([^"]+)"/);
+      a.download = m ? m[1] : "document";
+      a.click();
+      URL.revokeObjectURL(url);
+    }} catch (e) {{
+      err.textContent = "Request failed: " + e.message;
+    }}
+  }}
+
+  document.getElementById("prompt").addEventListener("keypress",
+    e => {{ if (e.key === "Enter") askPrompt(); }});
+
   loadExample();
 </script>
 <script data-examples="{examples_json}"></script>
@@ -337,6 +415,9 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             self._fail(421, "misdirected request")
             return
+        if self.path == "/ask":
+            self._handle_ask()
+            return
         if self.path != "/generate":
             self._fail(404, "not found")
             return
@@ -377,9 +458,49 @@ class _Handler(BaseHTTPRequestHandler):
             self._fail(400, "render failed", f"render failed: {err}")
             return
         name = _safe_filename(filename or auto_title, fmt)
+        self._send_file(body, _MIME[fmt], name)
+
+    def _handle_ask(self) -> None:
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._fail(415, "unsupported media type")
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 100_000:
+            self._fail(413, "request too large")
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            self._fail(400, "invalid JSON", f"invalid JSON: {err}")
+            return
+        if not isinstance(payload, dict):
+            self._fail(400, "bad request", "top-level JSON must be an object")
+            return
+        prompt = str(payload.get("prompt") or "").strip()
+        if not prompt:
+            self._fail(400, "bad request", "prompt is required")
+            return
+        if len(prompt) > 2000:
+            self._fail(400, "bad request", "prompt is too long")
+            return
+        fmt_override = str(payload.get("format") or "").lower()
+        provider_pref = str(payload.get("provider") or "auto").lower()
+        if provider_pref not in ("auto", "rules", "ollama"):
+            self._fail(400, "bad request", "provider must be auto, rules, or ollama")
+            return
+        try:
+            body, title, fmt = _render_ask(prompt, provider_pref, fmt_override)
+        except Exception as err:  # noqa: BLE001
+            self._fail(400, "ask failed", f"ask failed: {err}")
+            return
+        name = _safe_filename(title or "document", fmt)
+        self._send_file(body, _MIME[fmt], name)
+
+    def _send_file(self, body: bytes, mime: str, filename: str) -> None:
         self.send_response(200)
-        self.send_header("Content-Type", _MIME[fmt])
-        self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
