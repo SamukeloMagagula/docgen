@@ -1,0 +1,30 @@
+{
+  "title": "Platform Roadmap 2026",
+  "subtitle": "Engineering kickoff",
+  "slides": [
+    {
+      "heading": "Where we are",
+      "bullets": [
+        "4 services in production",
+        "~80% test coverage across the gateway",
+        "p50 latency at 72 ms"
+      ]
+    },
+    {
+      "heading": "Where we're going",
+      "body": ["Three themes for the year."],
+      "bullets": [
+        "Multi-region read replicas",
+        "Row-level authorisation in the data layer",
+        "Self-serve on-call rotations"
+      ]
+    },
+    {
+      "heading": "Non-goals",
+      "bullets": [
+        "Rewriting the ingest pipeline",
+        "A new SDK language"
+      ]
+    }
+  ]
+}

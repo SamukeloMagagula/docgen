@@ -1,0 +1,22 @@
+{
+  "name": "Ada Lovelace",
+  "email": "ada@example.com",
+  "phone": "+44 20 1234 5678",
+  "location": "London, UK",
+  "summary": "Mathematician and early computing pioneer. Known for recognising that machines could operate on symbols, not just numbers.",
+  "experience": [
+    {
+      "title": "Analyst",
+      "company": "Analytical Engine Project",
+      "dates": "1842–1843",
+      "highlights": [
+        "Wrote the first published algorithm intended to be run on a machine (computing Bernoulli numbers).",
+        "Authored extensive translator's notes on Babbage's Analytical Engine."
+      ]
+    }
+  ],
+  "education": [
+    {"degree": "Private tuition in mathematics and logic", "school": "London", "year": "1830s"}
+  ],
+  "skills": ["Mathematics", "Analytical reasoning", "Technical writing"]
+}

@@ -1,0 +1,12 @@
+{
+  "number": "2026-001",
+  "from": "Jane Developer",
+  "to": "Acme Co",
+  "date": "2026-01-10",
+  "due": "2026-01-24",
+  "currency": "USD",
+  "items": [
+    {"description": "Backend consulting", "qty": 12, "price": 150},
+    {"description": "On-call retainer",   "qty": 1,  "price": 500}
+  ]
+}
