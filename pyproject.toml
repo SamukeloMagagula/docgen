@@ -16,9 +16,6 @@ dependencies = [
     "python-pptx>=0.6.21",
 ]
 
-[project.optional-dependencies]
-test = ["pytest>=7"]
-
 [project.scripts]
 docgen = "docgen.cli:main"
 
