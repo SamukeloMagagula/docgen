@@ -46,7 +46,7 @@ def _add_content_slide(prs: Presentation, section: Section) -> None:
             first = False
 
     for table in section.tables:
-        headers = table.headers
+        headers = table.normalised_headers()
         rows = table.normalised_rows()
         width = len(headers) if headers else (len(rows[0]) if rows else 0)
         if width == 0:

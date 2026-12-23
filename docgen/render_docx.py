@@ -42,8 +42,8 @@ def render(spec: DocSpec, out: Path) -> Path:
                 p = doc.add_paragraph(table.caption)
                 for run in p.runs:
                     run.italic = True
-            headers = table.headers or (
-                [""] * (max((len(r) for r in table.rows), default=0))
+            headers = table.normalised_headers() or (
+                [""] * (max((len(r) for r in table.rows[:1]), default=0))
             )
             rows = table.normalised_rows()
             width = len(headers)

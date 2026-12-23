@@ -18,13 +18,18 @@ from typing import List
 
 # Document-shape caps. Chosen large enough that no honest document
 # approaches them, small enough that a crafted "1 cell × 10M columns"
-# payload can't make normalisation walk off the memory cliff. The
-# dimension caps are the real defence — they are applied via slicing
-# before any padding runs, so a claimed width of 10M never allocates
-# a single padded cell.
+# payload can't make normalisation walk off the memory cliff.
+#
+# Caps are enforced inside Table.__post_init__ / Section.__post_init__
+# / DocSpec.__post_init__ so every construction path passes through
+# the gate — templates, from_dict, and any future callers building IR
+# objects directly. Padding in normalised_rows reads from already
+# capped data, so a claimed width of 10M never allocates a single
+# padded cell.
 MAX_COLS = 256          # Excel supports 16384; 256 is more than any real table.
 MAX_ROWS_PER_TABLE = 10_000
 MAX_SECTIONS = 200
+MAX_TOTAL_CELLS = 3_000_000  # whole-document budget across every table
 
 
 @dataclass
@@ -37,6 +42,21 @@ class Table:
     headers: List[str] = field(default_factory=list)
     rows: List[List[str]] = field(default_factory=list)
     caption: str = ""
+
+    def __post_init__(self) -> None:
+        # Enforce caps on every construction path — direct Table(...),
+        # from_dict, and templates all land here.
+        if len(self.headers) > MAX_COLS:
+            self.headers = self.headers[:MAX_COLS]
+        if len(self.rows) > MAX_ROWS_PER_TABLE:
+            self.rows = self.rows[:MAX_ROWS_PER_TABLE]
+        self.rows = [list(r[:MAX_COLS]) for r in self.rows]
+
+    def normalised_headers(self) -> List[str]:
+        """Capped headers. Renderers use this instead of `self.headers`
+        directly so a width derived from headers is always within caps,
+        even if a caller mutated `self.headers` after construction."""
+        return self.headers[:MAX_COLS]
 
     def normalised_rows(self) -> List[List[str]]:
         raw_width = (
@@ -81,6 +101,25 @@ class DocSpec:
     author: str = ""
     sections: List[Section] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        if len(self.sections) > MAX_SECTIONS:
+            self.sections = self.sections[:MAX_SECTIONS]
+        # Whole-document cell budget: every table in every section,
+        # cumulative. Reject the document rather than silently truncate
+        # — one oversized table sneaking in would be hard to notice.
+        total = 0
+        for section in self.sections:
+            for table in section.tables:
+                width = len(table.normalised_headers()) or max(
+                    (len(r) for r in table.rows), default=0
+                )
+                width = min(width, MAX_COLS)
+                total += width * len(table.rows)
+                if total > MAX_TOTAL_CELLS:
+                    raise ValueError(
+                        f"document exceeds the {MAX_TOTAL_CELLS}-cell aggregate cap"
+                    )
+
 
 # --- construction from loose dicts -----------------------------------------
 
@@ -100,23 +139,17 @@ def from_dict(data: dict) -> DocSpec:
         raise TypeError("spec.sections must be a list")
 
     sections: List[Section] = []
-    for raw in sections_raw[:MAX_SECTIONS]:
+    for raw in sections_raw:
         if not isinstance(raw, dict):
             continue
         tables: List[Table] = []
-        for t in (raw.get("tables") or [])[:MAX_SECTIONS]:
+        for t in raw.get("tables") or []:
             if not isinstance(t, dict):
                 continue
-            headers_raw = t.get("headers") or []
-            rows_raw = t.get("rows") or []
-            # Hard caps per table: columns, rows, and cell count. The
-            # cell-count cap stops a row × col product that squeaks
-            # past the individual caps from allocating gigabytes.
-            headers = [str(h) for h in headers_raw[:MAX_COLS]]
-            rows = [
-                [str(c) for c in (r or [])[:MAX_COLS]]
-                for r in rows_raw[:MAX_ROWS_PER_TABLE]
-            ]
+            # Caps are enforced in Table.__post_init__; from_dict just
+            # coerces types.
+            headers = [str(h) for h in (t.get("headers") or [])]
+            rows = [[str(c) for c in (r or [])] for r in (t.get("rows") or [])]
             tables.append(Table(headers=headers, rows=rows, caption=str(t.get("caption") or "")))
         sections.append(
             Section(

@@ -68,6 +68,40 @@ def test_table_normalisation_with_no_headers_uses_widest_row():
     assert rows == [["1", "2"], ["x", ""]]
 
 
+def test_table_post_init_caps_direct_construction():
+    # Caps must fire on direct Table(...) too — not just via from_dict.
+    # Otherwise a template builder bypassing from_dict could land
+    # oversized data straight into the IR.
+    from docgen.spec import MAX_COLS, MAX_ROWS_PER_TABLE
+    t = Table(
+        headers=[str(i) for i in range(5_000)],
+        rows=[["a"] * 10 for _ in range(100_000)],
+    )
+    assert len(t.headers) == MAX_COLS
+    assert len(t.rows) == MAX_ROWS_PER_TABLE
+
+
+def test_docspec_rejects_aggregate_cell_overflow():
+    # One table under the per-table cap, but two together push past
+    # the whole-document budget. The DocSpec init must refuse rather
+    # than silently truncate — truncation is hard to notice.
+    import pytest
+    from docgen.spec import MAX_COLS, MAX_ROWS_PER_TABLE
+
+    big_table = Table(
+        headers=[str(i) for i in range(MAX_COLS)],
+        rows=[["x"] * MAX_COLS for _ in range(MAX_ROWS_PER_TABLE)],
+    )
+    with pytest.raises(ValueError):
+        DocSpec(
+            title="t",
+            sections=[
+                Section(heading="a", tables=[big_table]),
+                Section(heading="b", tables=[big_table]),
+            ],
+        )
+
+
 def test_from_dict_caps_table_dimensions():
     # Headers claiming 50k columns and rows claiming 200k rows must be
     # sliced down to the hard caps during parse — before any padding

@@ -91,7 +91,7 @@ def _write_section(ws, section: Section) -> None:
             _write_text(cell, table.caption)
             cell.font = Font(italic=True)
             row += 1
-        headers = table.headers
+        headers = table.normalised_headers()
         if headers:
             for i, h in enumerate(headers, start=1):
                 cell = ws.cell(row=row, column=i)
