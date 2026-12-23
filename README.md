@@ -66,13 +66,6 @@ template + JSON editor below, and a download button. 127.0.0.1 only.
 
 `docgen list` prints the template names with their required fields.
 
-## Tests
-
-```bash
-pip install -e ".[test]"
-pytest -q
-```
-
 ## License
 
 MIT. See [`LICENSE`](LICENSE).
