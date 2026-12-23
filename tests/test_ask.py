@@ -146,6 +146,31 @@ def test_ollama_provider_fails_closed_on_malformed_urls(monkeypatch):
             OllamaProvider()
 
 
+def test_ollama_provider_refuses_bad_port(monkeypatch):
+    # A non-numeric port makes `.port` raise ValueError. The
+    # consolidated parser catches it; the constructor must fail
+    # closed rather than crashing with an uncaught exception that
+    # could leak details.
+    from docgen.content.ollama import OllamaProvider
+    monkeypatch.setenv("OLLAMA_URL", "http://127.0.0.1:not-a-port")
+    monkeypatch.delenv("OLLAMA_ALLOW_REMOTE", raising=False)
+    with pytest.raises(RuntimeError):
+        OllamaProvider()
+
+
+def test_ollama_refusal_has_no_exception_chain(monkeypatch):
+    # `raise ... from None` must suppress the __cause__ so default
+    # tracebacks don't surface the raw ValueError (which may quote
+    # parts of OLLAMA_URL).
+    from docgen.content.ollama import OllamaProvider
+    monkeypatch.setenv("OLLAMA_URL", "http://127.0.0.1:not-a-port")
+    monkeypatch.delenv("OLLAMA_ALLOW_REMOTE", raising=False)
+    with pytest.raises(RuntimeError) as exc:
+        OllamaProvider()
+    assert exc.value.__cause__ is None
+    assert exc.value.__suppress_context__ is True
+
+
 def test_ollama_error_message_strips_userinfo_and_path(monkeypatch):
     # If a remote URL is refused, the message must not echo userinfo
     # or a path/query — the raw value could carry a credential or

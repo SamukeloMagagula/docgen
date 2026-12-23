@@ -60,32 +60,36 @@ _NO_PROXY_OPENER = urllib.request.build_opener(
 )
 
 
-def _parse_endpoint(url: str) -> "tuple[str, str] | None":
-    """Return `(scheme, host)` if `url` is a usable http(s) endpoint
-    with a non-empty hostname. Returns None for anything malformed —
-    the caller treats None as "not a loopback endpoint".
+def _parse_endpoint(url: str) -> "tuple[str, str, int | None] | None":
+    """Return `(scheme, host, port)` if `url` is a usable http(s)
+    endpoint with a non-empty hostname. Returns None for anything
+    malformed — the caller treats None as "not a loopback endpoint".
 
-    Fail-closed: a scheme-less, hostname-less, or unknown-scheme URL
-    never reads as loopback. Rebuilding the request URL from this
-    tuple (see `OllamaProvider.__init__`) stops any later parser
-    differential from mattering: we validate and send the same
+    Fail-closed: a scheme-less, hostname-less, unknown-scheme or
+    bad-port URL never reads as loopback. Rebuilding the request URL
+    from this tuple (see `OllamaProvider.__init__`) stops any later
+    parser differential from mattering: we validate and send the same
     normalised form.
+
+    One try/except covers urlparse + .hostname + .port — any of them
+    can raise ValueError on hostile input (e.g. a non-numeric port).
     """
     try:
         parsed = urllib.parse.urlparse(url)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
     except ValueError:
         return None
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
     if scheme not in ("http", "https") or not host:
         return None
-    return scheme, host
+    return scheme, host, port
 
 
-def _is_loopback_endpoint(scheme_host: "tuple[str, str] | None") -> bool:
-    if not scheme_host:
+def _is_loopback_endpoint(endpoint: "tuple[str, str, int | None] | None") -> bool:
+    if not endpoint:
         return False
-    _scheme, host = scheme_host
+    _scheme, host, _port = endpoint
     if host == "localhost":
         return True
     try:
@@ -94,16 +98,16 @@ def _is_loopback_endpoint(scheme_host: "tuple[str, str] | None") -> bool:
         return False
 
 
-def _safe_endpoint_label(scheme_host: "tuple[str, str] | None") -> str:
+def _safe_endpoint_label(endpoint: "tuple[str, str, int | None] | None") -> str:
     """A log-safe rendering of the endpoint: scheme + hostname only.
 
     Strips userinfo, path, query, fragment so a credential or an
     internal path never ends up in an error message that reaches
     stderr or the web UI's 400 body.
     """
-    if not scheme_host:
+    if not endpoint:
         return "<malformed OLLAMA_URL>"
-    scheme, host = scheme_host
+    scheme, host, _port = endpoint
     return f"{scheme}://{host}"
 
 
@@ -112,31 +116,29 @@ class OllamaProvider:
 
     def __init__(self) -> None:
         raw = os.environ.get("OLLAMA_URL", _DEFAULT_URL).strip()
-        parsed = urllib.parse.urlparse(raw)
+        # Single parse. Any ValueError inside urlparse/.hostname/.port
+        # is folded into "endpoint is None" so bad input never reaches
+        # the request path.
         endpoint = _parse_endpoint(raw)
         self._model = os.environ.get("OLLAMA_MODEL", _DEFAULT_MODEL)
         self._endpoint_label = _safe_endpoint_label(endpoint)
 
         allow_remote = os.environ.get("OLLAMA_ALLOW_REMOTE") == "1"
+        if endpoint is None:
+            # `from None` suppresses the exception-chain so the raw
+            # ValueError string (which may quote parts of OLLAMA_URL)
+            # never reaches logs or the HTTP response.
+            raise RuntimeError("OLLAMA_URL is not a valid http(s) URL.") from None
         if not _is_loopback_endpoint(endpoint) and not allow_remote:
-            # Error message carries only scheme + host, never the raw
-            # URL — it could hold userinfo, a path, or a query that
-            # names an internal host. Full value stays out of logs
-            # and out of /ask's 400 response body.
             raise RuntimeError(
                 f"{self._endpoint_label} is not a loopback address. "
                 "docgen refuses to send prompts off-machine by default. "
                 "Set OLLAMA_ALLOW_REMOTE=1 if you really mean it."
-            )
+            ) from None
 
-        # Rebuild the base URL from the validated scheme + host (+ port)
-        # so the URL we send is the one we validated. A later parser
-        # differential between urlparse and the HTTP client can't
-        # smuggle a different host past the gate.
-        if endpoint is None:
-            raise RuntimeError("OLLAMA_URL is not a valid http(s) URL.")
-        scheme, host = endpoint
-        port = parsed.port
+        # Rebuild the base URL from the validated tuple so the URL we
+        # send is the one we validated.
+        scheme, host, port = endpoint
         netloc = f"{host}:{port}" if port else host
         self._url = f"{scheme}://{netloc}"
 

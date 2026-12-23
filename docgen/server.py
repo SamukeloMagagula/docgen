@@ -453,9 +453,12 @@ class _Handler(BaseHTTPRequestHandler):
         except KeyError as err:
             self._fail(400, "unknown template", str(err))
             return
-        except Exception as err:  # noqa: BLE001
-            # Never interpolate exception text into the reason phrase.
-            self._fail(400, "render failed", f"render failed: {err}")
+        except Exception:  # noqa: BLE001
+            # Keep the body generic — the exception text may name
+            # internal paths or configuration values. Full detail is
+            # already in the operator's stderr via the handler's own
+            # logging, not in the HTTP response.
+            self._fail(400, "render failed", "render failed (check server logs)")
             return
         name = _safe_filename(filename or auto_title, fmt)
         self._send_file(body, _MIME[fmt], name)
@@ -493,13 +496,12 @@ class _Handler(BaseHTTPRequestHandler):
             body, title, fmt = _render_ask(prompt, provider_pref, fmt_override)
         except RuntimeError:
             # Provider configuration errors (e.g. remote OLLAMA_URL
-            # without opt-in) may name internal hosts. Keep the body
-            # generic — the full error is already in the server
-            # operator's stderr, not in the response.
+            # without opt-in) may name internal hosts.
             self._fail(400, "provider error", "provider error (check server logs)")
             return
-        except Exception as err:  # noqa: BLE001
-            self._fail(400, "ask failed", f"ask failed: {err}")
+        except Exception:  # noqa: BLE001
+            # Same reasoning as the render path — generic to the wire.
+            self._fail(400, "ask failed", "ask failed (check server logs)")
             return
         name = _safe_filename(title or "document", fmt)
         self._send_file(body, _MIME[fmt], name)
