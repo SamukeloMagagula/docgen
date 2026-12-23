@@ -128,6 +128,40 @@ def test_ollama_provider_remote_with_opt_in(monkeypatch):
     OllamaProvider()  # no raise
 
 
+def test_ollama_provider_fails_closed_on_malformed_urls(monkeypatch):
+    # Previously, an empty-hostname or scheme-less URL would read as
+    # loopback via the fall-through `host == ""` branch. Fail closed:
+    # malformed + no opt-in → refuse to construct.
+    from docgen.content.ollama import OllamaProvider
+    for bad in [
+        "URL:http://example.com:11434",  # parser differential
+        "http:///",                       # no host
+        "ftp://127.0.0.1:11434",          # unknown scheme
+        "",                               # empty
+        "not a url",                      # nonsense
+    ]:
+        monkeypatch.setenv("OLLAMA_URL", bad)
+        monkeypatch.delenv("OLLAMA_ALLOW_REMOTE", raising=False)
+        with pytest.raises(RuntimeError):
+            OllamaProvider()
+
+
+def test_ollama_error_message_strips_userinfo_and_path(monkeypatch):
+    # If a remote URL is refused, the message must not echo userinfo
+    # or a path/query — the raw value could carry a credential or
+    # name an internal resource.
+    from docgen.content.ollama import OllamaProvider
+    monkeypatch.setenv("OLLAMA_URL", "http://alice:secret@internal.corp:9000/models?token=hunter2")
+    monkeypatch.delenv("OLLAMA_ALLOW_REMOTE", raising=False)
+    with pytest.raises(RuntimeError) as exc:
+        OllamaProvider()
+    msg = str(exc.value)
+    assert "secret" not in msg
+    assert "hunter2" not in msg
+    assert "alice" not in msg
+    assert "/models" not in msg
+
+
 def test_build_provider_rules_is_deterministic():
     # Same input → same output. This matters because people will edit
     # the ask prompt repeatedly and shouldn't see drift.

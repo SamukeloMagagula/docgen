@@ -491,6 +491,13 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             body, title, fmt = _render_ask(prompt, provider_pref, fmt_override)
+        except RuntimeError:
+            # Provider configuration errors (e.g. remote OLLAMA_URL
+            # without opt-in) may name internal hosts. Keep the body
+            # generic — the full error is already in the server
+            # operator's stderr, not in the response.
+            self._fail(400, "provider error", "provider error (check server logs)")
+            return
         except Exception as err:  # noqa: BLE001
             self._fail(400, "ask failed", f"ask failed: {err}")
             return

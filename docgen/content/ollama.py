@@ -34,20 +34,59 @@ _DEFAULT_URL = "http://127.0.0.1:11434"
 _DEFAULT_MODEL = "llama3"
 _TIMEOUT = 60
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects.
+
+    Without this, a loopback-passing URL that 302s to an external host
+    would bypass the gate: `_is_loopback` only checks the URL we hand
+    urllib, not whatever that URL points at. Returning None from
+    `redirect_request` turns the redirect into an HTTPError instead
+    of a follow-through.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+
 # urllib.request.urlopen honours HTTP_PROXY / HTTPS_PROXY / ALL_PROXY
 # from the environment. A proxy would route the prompt through a
 # third party — the exact outcome the docgen "no third-party API"
-# promise rules out. Build an opener with an empty ProxyHandler so
-# every outbound call ignores the ambient proxy settings.
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# promise rules out. Build an opener with an empty ProxyHandler plus
+# a no-op redirect handler so every outbound call ignores the ambient
+# proxy settings AND a 302 away from loopback cannot escape the gate.
+_NO_PROXY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirect(),
+)
 
 
-def _is_loopback(url: str) -> bool:
+def _parse_endpoint(url: str) -> "tuple[str, str] | None":
+    """Return `(scheme, host)` if `url` is a usable http(s) endpoint
+    with a non-empty hostname. Returns None for anything malformed —
+    the caller treats None as "not a loopback endpoint".
+
+    Fail-closed: a scheme-less, hostname-less, or unknown-scheme URL
+    never reads as loopback. Rebuilding the request URL from this
+    tuple (see `OllamaProvider.__init__`) stops any later parser
+    differential from mattering: we validate and send the same
+    normalised form.
+    """
     try:
-        host = urllib.parse.urlparse(url).hostname or ""
+        parsed = urllib.parse.urlparse(url)
     except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    return scheme, host
+
+
+def _is_loopback_endpoint(scheme_host: "tuple[str, str] | None") -> bool:
+    if not scheme_host:
         return False
-    if host in ("localhost", ""):
+    _scheme, host = scheme_host
+    if host == "localhost":
         return True
     try:
         return ipaddress.ip_address(host).is_loopback
@@ -55,21 +94,51 @@ def _is_loopback(url: str) -> bool:
         return False
 
 
+def _safe_endpoint_label(scheme_host: "tuple[str, str] | None") -> str:
+    """A log-safe rendering of the endpoint: scheme + hostname only.
+
+    Strips userinfo, path, query, fragment so a credential or an
+    internal path never ends up in an error message that reaches
+    stderr or the web UI's 400 body.
+    """
+    if not scheme_host:
+        return "<malformed OLLAMA_URL>"
+    scheme, host = scheme_host
+    return f"{scheme}://{host}"
+
+
 class OllamaProvider:
     name = "ollama"
 
     def __init__(self) -> None:
-        self._url = os.environ.get("OLLAMA_URL", _DEFAULT_URL).rstrip("/")
+        raw = os.environ.get("OLLAMA_URL", _DEFAULT_URL).strip()
+        parsed = urllib.parse.urlparse(raw)
+        endpoint = _parse_endpoint(raw)
         self._model = os.environ.get("OLLAMA_MODEL", _DEFAULT_MODEL)
-        # Safety gate: refuse a non-loopback Ollama URL unless the user
-        # opts in explicitly. Otherwise a misconfigured OLLAMA_URL =
-        # "http://attacker/" would silently ship every prompt off-box.
-        if not _is_loopback(self._url) and os.environ.get("OLLAMA_ALLOW_REMOTE") != "1":
+        self._endpoint_label = _safe_endpoint_label(endpoint)
+
+        allow_remote = os.environ.get("OLLAMA_ALLOW_REMOTE") == "1"
+        if not _is_loopback_endpoint(endpoint) and not allow_remote:
+            # Error message carries only scheme + host, never the raw
+            # URL — it could hold userinfo, a path, or a query that
+            # names an internal host. Full value stays out of logs
+            # and out of /ask's 400 response body.
             raise RuntimeError(
-                f"OLLAMA_URL={self._url!r} is not a loopback address. "
+                f"{self._endpoint_label} is not a loopback address. "
                 "docgen refuses to send prompts off-machine by default. "
                 "Set OLLAMA_ALLOW_REMOTE=1 if you really mean it."
             )
+
+        # Rebuild the base URL from the validated scheme + host (+ port)
+        # so the URL we send is the one we validated. A later parser
+        # differential between urlparse and the HTTP client can't
+        # smuggle a different host past the gate.
+        if endpoint is None:
+            raise RuntimeError("OLLAMA_URL is not a valid http(s) URL.")
+        scheme, host = endpoint
+        port = parsed.port
+        netloc = f"{host}:{port}" if port else host
+        self._url = f"{scheme}://{netloc}"
 
     def healthy(self) -> bool:
         """Cheap probe: GET /api/tags. Returns False on any error so
@@ -106,7 +175,10 @@ class OllamaProvider:
             with _NO_PROXY_OPENER.open(req, timeout=_TIMEOUT) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.URLError as err:
-            raise RuntimeError(f"ollama unreachable at {self._url}: {err}") from err
+            # Narrow label (scheme + host only) in the error.
+            raise RuntimeError(
+                f"ollama unreachable at {self._endpoint_label}: {err}"
+            ) from err
 
         wrapper = json.loads(body)
         raw = wrapper.get("response") or "{}"
