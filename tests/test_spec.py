@@ -66,3 +66,32 @@ def test_table_normalisation_with_no_headers_uses_widest_row():
     t = Table(headers=[], rows=[["1", "2"], ["x"]])
     rows = t.normalised_rows()
     assert rows == [["1", "2"], ["x", ""]]
+
+
+def test_from_dict_caps_table_dimensions():
+    # Headers claiming 50k columns and rows claiming 200k rows must be
+    # sliced down to the hard caps during parse — before any padding
+    # runs in normalised_rows. That's the real amplification defence.
+    from docgen.spec import MAX_COLS, MAX_ROWS_PER_TABLE
+    spec = from_dict({
+        "title": "t",
+        "sections": [{
+            "heading": "x",
+            "tables": [{
+                "headers": [str(i) for i in range(50_000)],
+                "rows": [["a"] for _ in range(200_000)],
+            }],
+        }],
+    })
+    table = spec.sections[0].tables[0]
+    assert len(table.headers) == MAX_COLS
+    assert len(table.rows) == MAX_ROWS_PER_TABLE
+
+
+def test_normalised_rows_caps_pad_width():
+    # If headers somehow claim more cols than MAX_COLS, the padded row
+    # cannot be longer than MAX_COLS — even if construction skips caps.
+    from docgen.spec import MAX_COLS
+    t = Table(headers=[str(i) for i in range(MAX_COLS + 50)], rows=[["x"]])
+    rows = t.normalised_rows()
+    assert len(rows[0]) == MAX_COLS

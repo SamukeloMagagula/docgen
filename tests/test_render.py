@@ -70,3 +70,37 @@ def test_xlsx_sanitises_sheet_name(tmp_path):
     out = tmp_path / "sheet.xlsx"
     render_xlsx.render(spec, out)
     assert out.exists()
+
+
+def test_xlsx_neutralises_formula_injection(tmp_path):
+    # Cells whose content starts with =, +, -, @ would otherwise
+    # execute as formulas on open. The renderer must prefix them with
+    # Excel's text-escape apostrophe so the content is treated as text.
+    from openpyxl import load_workbook
+
+    injected = [
+        '=HYPERLINK("https://evil","click")',
+        "+SUM(A1:A10)",
+        "@cmd",
+        "-2+2",
+    ]
+    spec = DocSpec(
+        title="Payable To",
+        sections=[Section(
+            heading="Row",
+            tables=[Table(
+                headers=["Name", "Note"],
+                rows=[[val, "normal"] for val in injected],
+            )],
+        )],
+    )
+    out = tmp_path / "formula.xlsx"
+    render_xlsx.render(spec, out)
+    wb = load_workbook(out)
+    ws = wb["Row"]
+    stored_values = [cell.value for row in ws.iter_rows() for cell in row if cell.value]
+    for payload in injected:
+        # Each value must be present and prefixed with an apostrophe —
+        # the raw dangerous form must not exist anywhere in the sheet.
+        assert ("'" + payload) in stored_values
+        assert payload not in stored_values

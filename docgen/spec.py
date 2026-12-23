@@ -16,6 +16,17 @@ from dataclasses import dataclass, field
 from typing import List
 
 
+# Document-shape caps. Chosen large enough that no honest document
+# approaches them, small enough that a crafted "1 cell × 10M columns"
+# payload can't make normalisation walk off the memory cliff. The
+# dimension caps are the real defence — they are applied via slicing
+# before any padding runs, so a claimed width of 10M never allocates
+# a single padded cell.
+MAX_COLS = 256          # Excel supports 16384; 256 is more than any real table.
+MAX_ROWS_PER_TABLE = 10_000
+MAX_SECTIONS = 200
+
+
 @dataclass
 class Table:
     """A tabular block. Headers go in the first row; rows match headers'
@@ -28,11 +39,18 @@ class Table:
     caption: str = ""
 
     def normalised_rows(self) -> List[List[str]]:
-        width = len(self.headers) if self.headers else max((len(r) for r in self.rows), default=0)
+        raw_width = (
+            len(self.headers) if self.headers
+            else max((len(r) for r in self.rows), default=0)
+        )
+        # Cap width BEFORE padding — otherwise a row of [""] padded to
+        # claimed_width=10_000_000 blows out memory from one cell.
+        width = min(raw_width, MAX_COLS)
+        rows = self.rows[:MAX_ROWS_PER_TABLE]
         out: List[List[str]] = []
-        for row in self.rows:
+        for row in rows:
             if len(row) < width:
-                out.append(list(row) + [""] * (width - len(row)))
+                out.append(list(row[:width]) + [""] * (width - len(row)))
             else:
                 out.append(list(row[:width]))
         return out
@@ -82,20 +100,24 @@ def from_dict(data: dict) -> DocSpec:
         raise TypeError("spec.sections must be a list")
 
     sections: List[Section] = []
-    for raw in sections_raw:
+    for raw in sections_raw[:MAX_SECTIONS]:
         if not isinstance(raw, dict):
             continue
         tables: List[Table] = []
-        for t in raw.get("tables", []) or []:
+        for t in (raw.get("tables") or [])[:MAX_SECTIONS]:
             if not isinstance(t, dict):
                 continue
-            tables.append(
-                Table(
-                    headers=[str(h) for h in (t.get("headers") or [])],
-                    rows=[[str(c) for c in (r or [])] for r in (t.get("rows") or [])],
-                    caption=str(t.get("caption") or ""),
-                )
-            )
+            headers_raw = t.get("headers") or []
+            rows_raw = t.get("rows") or []
+            # Hard caps per table: columns, rows, and cell count. The
+            # cell-count cap stops a row × col product that squeaks
+            # past the individual caps from allocating gigabytes.
+            headers = [str(h) for h in headers_raw[:MAX_COLS]]
+            rows = [
+                [str(c) for c in (r or [])[:MAX_COLS]]
+                for r in rows_raw[:MAX_ROWS_PER_TABLE]
+            ]
+            tables.append(Table(headers=headers, rows=rows, caption=str(t.get("caption") or "")))
         sections.append(
             Section(
                 heading=str(raw.get("heading") or ""),

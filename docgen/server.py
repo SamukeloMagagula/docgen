@@ -277,55 +277,112 @@ def _page() -> str:
 # -------- HTTP handler -------------------------------------------------
 
 
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
+
+
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # noqa: A003
         # Quieter than the stdlib default; docgen is a local tool.
         pass
 
+    # --- helpers --------------------------------------------------------
+
+    def _fail(self, code: int, message: str, detail: str = "") -> None:
+        """Send an error with a CONSTANT reason phrase.
+
+        BaseHTTPRequestHandler writes `message` into the HTTP status
+        line unescaped. Interpolating exception text there would let a
+        crafted error carrying `\\r\\n` split the response. Status-line
+        reason stays fixed; the readable detail goes in the body with
+        an explicit Content-Type and nosniff header so a browser can't
+        reinterpret it as HTML.
+        """
+        body = (detail or message).encode("utf-8", "replace")
+        self.send_response(code, message)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _host_ok(self) -> bool:
+        # Strip the port off the Host header, then compare against the
+        # allowlist. Browsers set Host from the URL bar, so a cross-
+        # origin DNS-rebind attack on a local port would arrive with a
+        # foreign Host value.
+        host = (self.headers.get("Host") or "").split(":", 1)[0].strip().lower()
+        return host in _ALLOWED_HOSTS
+
+    # --- handlers -------------------------------------------------------
+
     def do_GET(self):  # noqa: N802
+        if not self._host_ok():
+            self._fail(421, "misdirected request")
+            return
         if self.path in ("/", "/index.html"):
             body = _page().encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
             return
-        self.send_error(404, "not found")
+        self._fail(404, "not found")
 
     def do_POST(self):  # noqa: N802
+        if not self._host_ok():
+            self._fail(421, "misdirected request")
+            return
         if self.path != "/generate":
-            self.send_error(404, "not found")
+            self._fail(404, "not found")
+            return
+        # Require JSON content-type so a form POST from another tab
+        # can't drive /generate without CORS preflight. docgen's own
+        # UI sends application/json explicitly.
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._fail(415, "unsupported media type")
             return
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > 1_000_000:
-            self.send_error(413, "request too large")
+            self._fail(413, "request too large")
             return
         try:
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as err:
-            self.send_error(400, f"invalid JSON: {err}")
+            # Keep the status-line reason constant; readable error to the body.
+            self._fail(400, "invalid JSON", f"invalid JSON: {err}")
+            return
+        if not isinstance(payload, dict):
+            self._fail(400, "bad request", "top-level JSON must be an object")
             return
         template = str(payload.get("template") or "")
         fmt = str(payload.get("format") or "docx").lower()
         filename = str(payload.get("filename") or "")
         data = payload.get("data") or {}
         if not isinstance(data, dict):
-            self.send_error(400, "data must be an object")
+            self._fail(400, "bad request", "data must be an object")
             return
         try:
             body, auto_title = _render(template, fmt, data)
         except KeyError as err:
-            self.send_error(400, str(err))
+            self._fail(400, "unknown template", str(err))
             return
         except Exception as err:  # noqa: BLE001
-            self.send_error(400, f"render failed: {err}")
+            # Never interpolate exception text into the reason phrase.
+            self._fail(400, "render failed", f"render failed: {err}")
             return
         name = _safe_filename(filename or auto_title, fmt)
         self.send_response(200)
         self.send_header("Content-Type", _MIME[fmt])
         self.send_header("Content-Disposition", f'attachment; filename="{name}"')
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 

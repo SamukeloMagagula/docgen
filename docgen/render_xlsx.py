@@ -24,6 +24,33 @@ _INVALID_SHEET_CHARS = re.compile(r"[:\\/?*\[\]]")
 _TITLE_FILL = PatternFill(start_color="1E40AF", end_color="1E40AF", fill_type="solid")
 _HEADER_FILL = PatternFill(start_color="DBEAFE", end_color="DBEAFE", fill_type="solid")
 
+# Excel treats a cell whose text starts with one of these as a formula
+# on open. A resume with `name = "=HYPERLINK(...)"` would otherwise
+# execute on the recipient's machine. Every user-supplied string goes
+# through _text() so leading formula triggers are neutralised with
+# openpyxl's `quotePrefix` + explicit string type.
+_FORMULA_LEADERS = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _write_text(cell, value) -> None:
+    """Write `value` to `cell` as literal text, never as a formula.
+
+    Excel evaluates a cell whose string starts with `=`, `+`, `-` or
+    `@` on open — a stored "=HYPERLINK(...)" is remote-code-execution-
+    adjacent on the recipient's machine (CSV / XLSX injection, OWASP).
+    Defence is Excel's own text-escape convention: prepend a single
+    apostrophe so the cell is parsed as literal text. We also force
+    `data_type = "s"` so openpyxl can't reinterpret the string as a
+    formula during save.
+    """
+    if isinstance(value, str):
+        if value and value[0] in _FORMULA_LEADERS:
+            value = "'" + value
+        cell.value = value
+        cell.data_type = "s"
+    else:
+        cell.value = value
+
 
 def _safe_sheet_name(name: str, used: set) -> str:
     cleaned = _INVALID_SHEET_CHARS.sub(" ", name).strip() or "Sheet"
@@ -41,34 +68,40 @@ def _safe_sheet_name(name: str, used: set) -> str:
 def _write_section(ws, section: Section) -> None:
     row = 1
     if section.heading:
-        ws.cell(row=row, column=1, value=section.heading).font = Font(size=14, bold=True)
+        cell = ws.cell(row=row, column=1)
+        _write_text(cell, section.heading)
+        cell.font = Font(size=14, bold=True)
         row += 2
     for para in section.body:
-        c = ws.cell(row=row, column=1, value=para)
+        c = ws.cell(row=row, column=1)
+        _write_text(c, para)
         c.alignment = Alignment(wrap_text=True, vertical="top")
         row += 1
     if section.body:
         row += 1
     for bullet in section.bullets:
-        ws.cell(row=row, column=1, value=f"\u2022 {bullet}")
+        _write_text(ws.cell(row=row, column=1), f"\u2022 {bullet}")
         row += 1
     if section.bullets:
         row += 1
 
     for table in section.tables:
         if table.caption:
-            ws.cell(row=row, column=1, value=table.caption).font = Font(italic=True)
+            cell = ws.cell(row=row, column=1)
+            _write_text(cell, table.caption)
+            cell.font = Font(italic=True)
             row += 1
         headers = table.headers
         if headers:
             for i, h in enumerate(headers, start=1):
-                cell = ws.cell(row=row, column=i, value=h)
+                cell = ws.cell(row=row, column=i)
+                _write_text(cell, h)
                 cell.font = Font(bold=True)
                 cell.fill = _HEADER_FILL
             row += 1
         for data_row in table.normalised_rows():
             for i, val in enumerate(data_row, start=1):
-                ws.cell(row=row, column=i, value=val)
+                _write_text(ws.cell(row=row, column=i), val)
             row += 1
         row += 1
 
@@ -91,16 +124,19 @@ def render(spec: DocSpec, out: Path) -> Path:
 
     summary = wb.active
     summary.title = _safe_sheet_name("Summary", used)
-    title_cell = summary.cell(row=1, column=1, value=spec.title)
+    title_cell = summary.cell(row=1, column=1)
+    _write_text(title_cell, spec.title)
     title_cell.font = Font(size=18, bold=True, color="FFFFFF")
     title_cell.fill = _TITLE_FILL
     summary.merge_cells(start_row=1, start_column=1, end_row=1, end_column=6)
     row = 2
     if spec.subtitle:
-        summary.cell(row=row, column=1, value=spec.subtitle).font = Font(italic=True)
+        c = summary.cell(row=row, column=1)
+        _write_text(c, spec.subtitle)
+        c.font = Font(italic=True)
         row += 1
     if spec.author:
-        summary.cell(row=row, column=1, value=spec.author)
+        _write_text(summary.cell(row=row, column=1), spec.author)
         row += 1
     summary.column_dimensions["A"].width = 60
 
